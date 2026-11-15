@@ -99,10 +99,10 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  the footer counts a failure and exits 1 on it
 PASS  the file imports as a module without running main
 --------------------------------------------------------------------
-332 assertions, 0 failed
+333 assertions, 0 failed
 ```
 
-The full run prints all 332 assertions. Each `...` line marks a cut in this block.
+The full run prints all 333 assertions. Each `...` line marks a cut in this block.
 
 ## What already exists
 
@@ -146,7 +146,7 @@ Server Agent.
 Python 3.9 or newer and nothing else. No database driver, no third-party package, no network.
 You run the SELECTs yourself with `sqlcmd` and give stepflow the CSV files.
 
-The same 332 assertions pass on Windows (Python 3.13.2), Ubuntu (Python 3.12.3) and Windows
+The same 333 assertions pass on Windows (Python 3.13.2), Ubuntu (Python 3.12.3) and Windows
 (Python 3.9.25). The three runs print the same text. Branch coverage is 100 percent (`coverage run --branch stepflow.py --self-test`: 1452
 statements, 362 branches). The code compiles with `python -W error` and passes `pyflakes`.
 
@@ -618,9 +618,9 @@ Exports and output
   shifted number column, is still shown. Treat the exports and the report as sensitive.
 - A row whose cell count differs from the header exits 2, whatever the cause. The usual cause is
   an unquoted comma in a step command, written by a client that splits on a separator.
-- A job or step name that holds a line break or a terminal escape code prints as it is, so a
-  name can make the report misleading, and it can forge a line such as a `VERDICT` line. Read
-  the exit code, not only the text.
+- A job, step or operator name, and a job name that a step command refers to, prints with each
+  control, bidi and zero-width character as a `\uXXXX` escape, so a name cannot forge a report
+  line. A name that differs from another only by such a character reads as a different name.
 - A step command with tens of thousands of consecutive bracketed identifiers can make the job
   reference scan very slow.
 - The check that `--report` does not name an input compares paths, not files, so a symlink, a

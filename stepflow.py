@@ -328,6 +328,17 @@ def clip(value, width=32):
     return text if len(text) <= width else text[:width - 4] + "...'"
 
 
+_UNSAFE_NAME = re.compile(
+    u"[\x00-\x1f\x7f-\x9f\u2028\u2029\u200b-\u200d\u202a-\u202e"
+    u"\u2066-\u2069\ufeff]")
+
+
+def scrub_name(text):
+    """A name safe to print: a control, bidi or zero-width character shows as
+    a \\u escape, so a hostile name cannot forge a line of the report."""
+    return _UNSAFE_NAME.sub(lambda m: "\\u%04x" % ord(m.group()), text)
+
+
 _PLAIN_CELL = re.compile(r"\A[0-9 .:+-]{0,24}\Z")
 
 
@@ -664,6 +675,7 @@ def analyse_references(jobs, steps):
     findings = []
     for step in steps:
         for kind, value in job_references(step.command):
+            value = scrub_name(value)
             matched, case_only = resolve(kind, value, jobs)
             where = "step %d (%s)" % (step.step_id, step.name)
             what = {"name": "the job named '%s'",
@@ -1996,6 +2008,22 @@ def self_test():
     code, outb, _ = run_cli(["--jobs", bom, "--steps", steps_csv])
     check(outb == out8, "a UTF-8 byte order mark is stripped")
 
+    hostile = "ok\x1b[2K\rFAKE\u202e\u200b\ufeff\u2066\n\x07"
+    hj = tmpfile("hostile_jobs.csv", "job_id,name,start_step_id\r\n"
+                 '%s,"job\x1b\u202ename",1\r\n' % j_load)
+    hs = tmpfile("hostile_steps.csv",
+                 "job_id,step_id,step_name,on_success_action,"
+                 "on_success_step_id,on_fail_action,on_fail_step_id,command,"
+                 'eol\r\n%s,1,"%s",3,0,2,0,"SELECT 1",$\r\n'
+                 % (j_load, hostile))
+    code, out, _ = run_cli(["--jobs", hj, "--steps", hs])
+    check(code == 1 and "DANGLING" in out and
+          not any(c in out.replace("\r\n", "\n") for c in
+                  "\x1b\r\x07\u202e\u200b\ufeff\u2066") and
+          "ok\\u001b[2K\\u000dFAKE\\u202e" in out,
+          "a hostile job or step name prints as \\u escapes, not as an "
+          "escape code, a bidi or a zero-width character  <-- pinned defect")
+
     path = tmpfile("latin.csv", "")
     with open(path, "wb") as handle:
         handle.write(b"job_id,name,start_step_id\n\xe9\xff\n")
@@ -2775,7 +2803,7 @@ def _cell_time(row, column, path, required=False):
 
 
 def load_jobs(path):
-    return [Job(_cell_job(r, path), r["name"],
+    return [Job(_cell_job(r, path), scrub_name(r["name"]),
                 _cell_int(r, "start_step_id", path))
             for r in read_table(path, COLUMNS["jobs"])]
 
@@ -2789,7 +2817,7 @@ def load_steps(path):
                                  "defined" % (path, r["_line"], column,
                                               r[column].strip()[:32]))
         steps.append(Step(_cell_job(r, path), _cell_int(r, "step_id", path),
-                          r["step_name"],
+                          scrub_name(r["step_name"]),
                           _cell_int(r, "on_success_action", path),
                           _cell_int(r, "on_success_step_id", path),
                           _cell_int(r, "on_fail_action", path),
@@ -2853,7 +2881,7 @@ def load_notify(path):
 
 
 def load_operators(path):
-    return [Operator(_cell_id(r, "id", path), r["name"],
+    return [Operator(_cell_id(r, "id", path), scrub_name(r["name"]),
                      _cell_choice(r, "enabled", path, (0, 1)),
                      r["email_address"], r["pager_address"],
                      _cell_choice(r, "pager_days", path, range(128)))
