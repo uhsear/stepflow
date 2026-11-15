@@ -99,10 +99,10 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  the footer counts a failure and exits 1 on it
 PASS  the file imports as a module without running main
 --------------------------------------------------------------------
-333 assertions, 0 failed
+334 assertions, 0 failed
 ```
 
-The full run prints all 333 assertions. Each `...` line marks a cut in this block.
+The full run prints all 334 assertions. Each `...` line marks a cut in this block.
 
 ## What already exists
 
@@ -146,7 +146,7 @@ Server Agent.
 Python 3.9 or newer and nothing else. No database driver, no third-party package, no network.
 You run the SELECTs yourself with `sqlcmd` and give stepflow the CSV files.
 
-The same 333 assertions pass on Windows (Python 3.13.2), Ubuntu (Python 3.12.3) and Windows
+The same 334 assertions pass on Windows (Python 3.13.2), Ubuntu (Python 3.12.3) and Windows
 (Python 3.9.25). The three runs print the same text. Branch coverage is 100 percent (`coverage run --branch stepflow.py --self-test`: 1452
 statements, 362 branches). The code compiles with `python -W error` and passes `pyflakes`.
 
@@ -618,9 +618,13 @@ Exports and output
   shifted number column, is still shown. Treat the exports and the report as sensitive.
 - A row whose cell count differs from the header exits 2, whatever the cause. The usual cause is
   an unquoted comma in a step command, written by a client that splits on a separator.
-- A job, step or operator name, and a job name that a step command refers to, prints with each
+- A job, step, operator or Agent mail profile name, and a job name that a step command refers to, prints with each
   control, bidi and zero-width character as a `\uXXXX` escape, so a name cannot forge a report
   line. A name that differs from another only by such a character reads as a different name.
+- The name escape covers the listed characters only. Other invisible format characters, such as
+  U+200E, U+200F, U+061C, U+2060 to U+2064, U+00AD and U+E0000 tags, print raw. None of them can
+  start a new report line. U+200C and U+200D also escape in ordinary text, so a ZWJ emoji or a
+  Persian name prints with escapes.
 - A step command with tens of thousands of consecutive bracketed identifiers can make the job
   reference scan very slow.
 - The check that `--report` does not name an input compares paths, not files, so a symlink, a

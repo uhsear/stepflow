@@ -2455,6 +2455,13 @@ def self_test():
           in out and "no finding fails the gate, 1 warning(s), but" in out,
           "a Linux mail export exits 3, not 0: the setting was not read  "
           "<-- pinned defect")
+    hostile_mail = tmpfile("ra_hostile.csv", mail_head +
+                           'Windows,1,"pX\x1b[2K\rFAKE\u202e",0,1,$\n')
+    code, out, _ = run_cli(["--jobs", ra_jobs, "--mail", hostile_mail])
+    check(code == 1 and "'pX\\u001b[2K\\u000dFAKE\\u202e' is not in" in out
+          and not any(c in out.replace("\r\n", "\n") for c in "\x1b\r\u202e"),
+          "a hostile Agent mail profile name prints as \\u escapes  "
+          "<-- pinned defect")
     hung_jobs = tmpfile("hung_jobs.csv", "job_id,name,start_step_id\n"
                         "255df894-0012-4cd7-b944-52afb317e2a6,sf nightly,1\n")
     hung_hist = tmpfile("hung_hist.csv", "instance_id,job_id,step_id,"
@@ -2907,7 +2914,7 @@ def load_mail(path):
             checks.append(_cell_choice(r, column, path, (0, 1)))
     return Mail(r["platform"], _cell_choice(r, "use_databasemail", path,
                                             (0, 1)),
-                r["databasemail_profile"], *checks)
+                scrub_name(r["databasemail_profile"]), *checks)
 
 
 class _Parser(argparse.ArgumentParser):
