@@ -1,7 +1,8 @@
 # stepflow
 
 Flag SQL Server Agent job steps that never run, watchdogs that find their job by name, runs far
-past their normal duration, and jobs that tell nobody when they fail, from exported `msdb` rows.
+past their normal duration, jobs that tell nobody when they fail, and steps that log success before
+their work, from exported `msdb` rows.
 
 A nightly job refreshed a reporting table in one step. That step was set to quit the job
 reporting success. Later, someone used a script to append a second step that rebuilt a helper
@@ -19,6 +20,10 @@ Then a job did fail, for real, and nobody heard of it. It had no operator set fo
 Someone had tried to fix that years before. A script set the Agent mail profile with the
 `@email_profile` parameter of `sp_set_sqlagent_properties`, which is the SQL Mail parameter. SQL
 Mail is gone, so the call stored no profile, and Agent never sent a mail.
+
+A last job kept its own log table, and a dashboard read it. The step wrote its Success row first and
+then started the load. For weeks the load died, and the row written before it kept the dashboard
+green.
 
 Nothing failed, so nothing alerted. Each of these faults is visible in `msdb`, if something
 reads the rows. stepflow reads them offline, from exports, and names each fault.
@@ -99,10 +104,10 @@ PASS  check() and raises() really do record a failure  <-- pinned defect
 PASS  the footer counts a failure and exits 1 on it
 PASS  the file imports as a module without running main
 --------------------------------------------------------------------
-334 assertions, 0 failed
+342 assertions, 0 failed
 ```
 
-The full run prints all 334 assertions. Each `...` line marks a cut in this block.
+The full run prints all 342 assertions. Each `...` line marks a cut in this block.
 
 ## What already exists
 
@@ -146,9 +151,9 @@ Server Agent.
 Python 3.9 or newer and nothing else. No database driver, no third-party package, no network.
 You run the SELECTs yourself with `sqlcmd` and give stepflow the CSV files.
 
-The same 334 assertions pass on Windows (Python 3.13.2), Ubuntu (Python 3.12.3) and Windows
-(Python 3.9.25). The three runs print the same text. Branch coverage is 100 percent (`coverage run --branch stepflow.py --self-test`: 1452
-statements, 362 branches). The code compiles with `python -W error` and passes `pyflakes`.
+The 342 assertions pass on Windows with Python 3.13.2, 3.12.10 and 3.9.25, and the runs print the
+same text. The version before the success-row check also passed on Ubuntu (Python 3.12.3). Branch coverage is 100 percent (`coverage run --branch stepflow.py --self-test`: 1537
+statements, 392 branches). The code compiles with `python -W error` and passes `pyflakes`.
 
 ```
 git clone https://github.com/uhsear/stepflow.git
@@ -165,8 +170,8 @@ command, and CmdExec, SSIS and PowerShell steps often carry a password or a conn
 string (for example `sqlcmd -P`). stepflow prints no step command text in an error, except the cut text of a `LIKE` pattern that is not valid (see Limits). An error names at most twelve
 header cells, and only a cell that is a known column name, and it shows a rejected cell only
 when the cell holds nothing but digits and the signs of a number or a time). It does print
-a job or step name, and the job-name literal that a `DISARMED` or `NAME_BOUND` finding
-found in a command. The CSV file holds the whole command. Keep `steps.csv` out of any repository and any ticket. `.gitignore` lists the file names
+a job or step name, the job-name literal that a `DISARMED` or `NAME_BOUND` finding
+found in a command, and the table or procedure names that a `SUCCESS_BEFORE_WORK` finding found. The CSV file holds the whole command. Keep `steps.csv` out of any repository and any ticket. `.gitignore` lists the file names
 used here, but a different name is not covered. Delete the exports when the run is done.
 
 The operators export holds the e-mail and pager address of every operator. Treat it the same
@@ -273,6 +278,7 @@ of the machine that runs stepflow.
 | `MAIL_NEVER_SENDS` | fail | The Agent mail setting cannot send. See "Failure alerts". |
 | `FAIL_CAN_END_GREEN` | warn | When this step fails, the job goes on to a step, and a path from there quits reporting success. |
 | `NAME_BOUND` | warn | A step command finds a job by its name. It works today, and a rename disarms it. |
+| `SUCCESS_BEFORE_WORK` | warn | A step command writes a success value to a log before any work, and never writes to that log again. See "Success rows". |
 | `NO_BASELINE` | warn, exit 3 | Some runs were not timed, because the job has too few successful runs to take a median from, or the job has no finished run in the history export. |
 | `MAIL_UNCHECKED` | warn, exit 3 | The mail setting was not read: no `--mail` export, or the export came from SQL Server on Linux. |
 
@@ -467,6 +473,22 @@ replaces the token at run time. For a step that acts on its own job, the token i
 does not change it. A script that creates such a step through `sqlcmd` needs `-x`. Without it,
 `sqlcmd` tries to expand the token itself and stops: "'JOBID' scripting variable not defined".
 
+### Success rows
+
+stepflow warns when all of these are true for one step command:
+
+- An `INSERT`, an `UPDATE ... SET` or an `EXEC` passes a string literal that is one of `success`,
+  `succeeded`, `successful`, `complete`, `completed` or `ok`, in any case.
+- Nothing before it changes data or can raise an error. An earlier write to the same log, such as a
+  "Started" row, does not count as work.
+- A statement after it does work: a write, an `EXEC`, a `SELECT ... INTO`, a `BACKUP`, a `RESTORE`
+  or an `ALTER INDEX`. A mail, an application lock, statistics and temporary tables do not count.
+- Nothing after it writes to the same log. A later row or a `CATCH` block that writes there can
+  correct the first row.
+
+It is a warning and not a failure, because the text of a command does not prove which table is a
+log. A success row inside an open transaction is not reported, because a rollback can remove it.
+
 ### A run against real exports
 
 These exports came from the SQL Server 2022 container above, through the `--sql` SELECTs and
@@ -475,7 +497,7 @@ These exports came from the SQL Server 2022 container above, through the `--sql`
 ```
 $ python stepflow.py --jobs jobs.csv --steps steps.csv --history history.csv --activity activity.csv
 stepflow: 14 job(s), 16 step(s), 46 history row(s), 14 activity row(s)
-checked: step flow, job references, run durations, running jobs
+checked: step flow, job references, success rows, run durations, running jobs
 
 FAIL  START_MISSING          sf no steps: the job has no steps. SQL Server Agent refuses to start it.
 FAIL  START_MISSING          sf start two: the start step is 2 and the job has steps 1. The job fails before any step runs.
@@ -509,7 +531,7 @@ CRLF in it. The export kept all of it, and the job reference at its end was foun
 
 | Code | Meaning |
 |---|---|
-| 0 | No finding fails the gate and every check ran. A `FAIL_CAN_END_GREEN` or `NAME_BOUND` warning may be present. |
+| 0 | No finding fails the gate and every check ran. A `FAIL_CAN_END_GREEN`, `NAME_BOUND` or `SUCCESS_BEFORE_WORK` warning may be present. |
 | 1 | At least one finding fails the gate. |
 | 2 | An export could not be read, is malformed, or disagrees with the jobs export, or `--report` could not be written. |
 | 3 | No finding fails the gate, but a check could not be made: a `NO_BASELINE` or `MAIL_UNCHECKED` warning is present. Read the `WARN` lines. |
@@ -556,6 +578,19 @@ Job references
 - The `LIKE` ESCAPE clause is not read. A pattern that uses one may resolve wrongly.
 - Name resolution assumes a case-insensitive `msdb` collation, which was the default in the
   tested container. A case-only match is still flagged, with a note.
+
+Success rows
+- The check was tested on commands written for the self-test. It was not run on a real `msdb`
+  export or on a SQL Server.
+- It reads one step command at a time. A step that only logs success, before another step does the
+  work, is not reported. A log write in a stored procedure, a script file or dynamic SQL is not seen.
+- A command that logs stage 1 as a success after its work, and stage 2 before its work, is not
+  reported, because work ran before the second row.
+- An `UPDATE` of a business table to `Complete` as the first statement of a step is reported, because
+  stepflow cannot tell that table from a log.
+- A status held in a variable, or built with `CASE`, `IIF` or `+`, is not read. An `UPDATE` through
+  an alias (`UPDATE l ... FROM dbo.etl_log AS l`) is not matched with the log's own name.
+- A transaction that has no rollback on error keeps the early row, and stepflow does not report it.
 
 Durations
 - It sees only the history that Agent has kept. Agent can be set to trim `sysjobhistory` by

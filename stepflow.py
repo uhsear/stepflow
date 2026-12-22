@@ -17,11 +17,11 @@ edited in its dialog, but a T-SQL edit gets no warning. A community script
 from 2012 finds steps that nothing routes to, one hop deep. dbachecks compares
 a running job with its average duration over a live connection. This tool
 reads exported msdb rows offline, walks the whole step graph from the start
-step, resolves every job that a string literal in a step command names, and
-times each finished or running run against the median of the job's other
-successful runs. It also reads the job notification columns, the operators and
-the Agent mail setting, and names each job that would tell nobody about a
-failure.
+step, resolves every job that a string literal in a step command names, warns
+about a step that logs success before its work, and times each finished or
+running run against the median of the job's other successful runs. It also
+reads the job notification columns, the operators and the Agent mail setting,
+and names each job that would tell nobody about a failure.
 
     python stepflow.py --self-test
     python stepflow.py --sql steps > steps.sql
@@ -84,7 +84,8 @@ RUN_STATUS = {0: "Failed", 1: "Succeeded", 2: "Retry", 3: "Canceled",
 GATE = ("START_MISSING", "UNREACHABLE", "DANGLING", "FAIL_REPORTS_SUCCESS",
         "DISARMED", "GREEN_OVER_FAILED_STEP", "FAR_PAST_NORMAL",
         "RUNNING_PAST_NORMAL", "NO_FAILURE_ALERT", "MAIL_NEVER_SENDS")
-WARN = ("FAIL_CAN_END_GREEN", "NAME_BOUND", "NO_BASELINE", "MAIL_UNCHECKED")
+WARN = ("FAIL_CAN_END_GREEN", "NAME_BOUND", "SUCCESS_BEFORE_WORK",
+        "NO_BASELINE", "MAIL_UNCHECKED")
 KINDS = GATE + WARN
 # Warnings for a check the run could not make. A clean run that holds one
 # exits 3, not 0, so a pipeline cannot read "could not tell" as "all clear".
@@ -702,6 +703,102 @@ def analyse_references(jobs, steps):
     return findings
 
 
+# A statement that changes something, or that ends or guards a path.
+_STATEMENT = re.compile(
+    r"(?<![\w.@#$\[])(?:"
+    r"(?P<write>insert|update|delete|merge|truncate table|exec|execute|"
+    r"backup|restore|alter index|(?<!insert )(?<!merge )(?<!\) )into)|"
+    r"(?P<stop>return|goto|else|begin catch)|"
+    r"(?P<begin>begin tran(?:saction)?)|(?P<end>commit|rollback)|"
+    r"(?P<throw>throw|raiserror ?\([^,]*, ?(?:1[1-9]|2\d)\b))(?!\w)", re.I)
+_TARGET = re.compile(
+    r" ?(?:top ?\([^)]*\) ?)?(?:(?:into|from) )?(?:@\w+ ?= ?)?"
+    r"((?:\[[^\]]*\]|[\w@#$.])+)", re.I)
+_BODY_END = re.compile(r";|\b(?:from|where|if|while|begin|end|print|declare)\b",
+                       re.I)
+_CHOICE = re.compile(r"\b(?:case|iif)\b", re.I)
+_VALUE = re.compile(r"\x01(\d+)\x01(?!\s*\+)")
+_SUCCESS_WORDS = frozenset(("success", "succeeded", "successful", "complete",
+                            "completed", "ok"))
+# Procedures that tell, lock or label. They are not the work.
+_NOT_WORK = frozenset(("sp_send_dbmail", "sp_getapplock", "sp_releaseapplock",
+                       "sp_set_session_context"))
+
+
+def early_success(text):
+    """(log, work) when a command writes a success row before any work.
+
+    The row counts only when nothing before it changed data or could raise an
+    error, and nothing after it writes the same log again. A row inside an
+    open transaction is left alone, because a rollback takes it back. None
+    when the command does not have this shape.
+    """
+    code, literals = _skeleton(text)
+    code = " ".join(code.split())
+    marks = list(_STATEMENT.finditer(code))
+    earlier = []
+    log = work = None
+    in_transaction = False
+    for i, mark in enumerate(marks):
+        if mark.group("begin") or mark.group("end"):
+            in_transaction = bool(mark.group("begin"))
+        elif mark.group("throw") and log is None:
+            return None
+        elif mark.group("stop") and log is not None and work is None:
+            return None
+        if not mark.group("write"):
+            continue
+        verb = mark.group("write").upper()
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(code)
+        body = code[mark.end():end]
+        found = _TARGET.match(body)
+        target = found.group(1) if found else ""
+        name = target.replace("[", "").replace("]", "").split(".")[-1].lower()
+        if name[:1] in ("@", "#") or name in _NOT_WORK or \
+                (verb, name) in (("UPDATE", "statistics"), ("EXECUTE", "as"),
+                                 ("EXEC", "as")):
+            continue
+        if log is not None:
+            if name == log[0]:
+                if verb not in ("DELETE", "TRUNCATE TABLE"):
+                    return None
+            elif work is None:
+                work = "%s %s" % (verb, target or "of dynamic SQL")
+            continue
+        values = body[found.end():] if found else ""
+        if verb == "UPDATE":
+            values = re.split(r"\bset\b", values, maxsplit=1, flags=re.I)[-1]
+        else:
+            values = re.split(r"\bset\b", values, maxsplit=1, flags=re.I)[0]
+        values = _BODY_END.split(values, maxsplit=1)[0]
+        if verb in ("INSERT", "UPDATE", "EXEC", "EXECUTE") and \
+                not _CHOICE.search(values) and any(
+                    literals[int(n)].strip().lower() in _SUCCESS_WORDS
+                    for n in _VALUE.findall(values)):
+            if in_transaction or any(e != name for e in earlier):
+                return None
+            log = (name, target)
+        else:
+            earlier.append(name)
+    return (log[1], work) if work else None
+
+
+def analyse_success_rows(jobs, steps):
+    """SUCCESS_BEFORE_WORK findings, one per step command at most."""
+    names = dict((j.job_id, j.name) for j in jobs)
+    findings = []
+    for step in steps:
+        early = early_success(step.command)
+        if early:
+            findings.append(Finding(
+                "SUCCESS_BEFORE_WORK", names[step.job_id],
+                "step %d (%s) writes a success value to %s before %s, and "
+                "never writes there again. If the work fails, the log still "
+                "says it succeeded." % ((step.step_id, step.name) + tuple(
+                    scrub_name(part) for part in early))))
+    return findings
+
+
 def runs_of(rows):
     """One job's history as (outcome row, step rows) pairs, oldest first.
 
@@ -1004,11 +1101,12 @@ def build_report(jobs, steps=None, history=None, activity=None,
     findings = []
     checked = []
     if steps is not None:
-        checked.extend(["step flow", "job references"])
+        checked.extend(["step flow", "job references", "success rows"])
         for job in jobs:
             findings.extend(analyse_flow(
                 job, [s for s in steps if s.job_id == job.job_id]))
         findings.extend(analyse_references(jobs, steps))
+        findings.extend(analyse_success_rows(jobs, steps))
     baselines = {}
     if history is not None:
         checked.append("run durations")
@@ -1474,6 +1572,94 @@ def self_test():
     check(kinds(found) == ["DISARMED"] and "0000000000ff" in found[0].text,
           "a job id that exists is fine, and one that does not is DISARMED")
 
+    # ---- a success row written before the work
+    log_row = "INSERT INTO dbo.etl_log (stage, status) VALUES ('load', 'Success');"
+    load = " EXEC dbo.load_parcels;"
+    check(early_success(log_row + load) ==
+          ("dbo.etl_log", "EXEC dbo.load_parcels"),
+          "a stage that logs Success before its work is caught  "
+          "<-- pinned defect")
+    check(early_success(log_row + load + " EXEC dbo.load_roads") ==
+          ("dbo.etl_log", "EXEC dbo.load_parcels"),
+          "with two pieces of work after the row, the first is named")
+    check(early_success(load + log_row) is None,
+          "the same two statements in the right order are clean")
+    found = analyse_success_rows(jobs, [watch(log_row + load)])
+    check(kinds(found) == ["SUCCESS_BEFORE_WORK"] and not found[0].gate and
+          found[0].job == "watchdog" and "dbo.etl_log" in found[0].text,
+          "it is a warning against the job, and it names the log")
+    check("SUCCESS_BEFORE_WORK" in kinds(build_report(
+        jobs, [watch(log_row + load)]).findings),
+          "build_report runs the check on every steps export")
+    early = (
+        ("a log procedure", "EXEC dbo.log_stage 'load', N'Succeeded'" + load),
+        ("an UPDATE", "UPDATE [dbo].[etl_log] SET status = 'Completed' "
+         "WHERE stage = 'load'" + load),
+        ("a row started first in the same log", "INSERT dbo.etl_log VALUES "
+         "('load', 'Started'); UPDATE dbo.etl_log SET status = 'OK';" + load),
+        ("INSERT ... SELECT", "INSERT dbo.etl_log SELECT 'load', 'success'" +
+         load),
+        ("work that is dynamic SQL", log_row + " EXEC (@sql)"),
+        ("work that is SELECT INTO", log_row +
+         " SELECT * INTO dbo.parcels FROM stage.parcels"),
+        ("a purge of the log after it", log_row + load +
+         " DELETE FROM dbo.etl_log WHERE run_date < @cutoff"),
+        ("a progress message before it", "RAISERROR('loading', 0, 1) WITH "
+         "NOWAIT; " + log_row + load),
+        ("a mail between", log_row + " EXEC msdb.dbo.sp_send_dbmail "
+         "@subject = 'x';" + load))
+    missed = [label for label, sql in early if early_success(sql) is None]
+    check(missed == [], "the shape is caught in %d more spellings: %s  "
+          "<-- pinned defect" % (len(early), ", ".join(missed) or "all"))
+    check(early_success(log_row + " EXEC (@sql)")[1] ==
+          "EXEC of dynamic SQL", "dynamic SQL is named as such")
+    clean = (
+        ("the log is written again", log_row + load + " UPDATE dbo.etl_log "
+         "SET status = 'Failed' WHERE @@ERROR <> 0"),
+        ("work ran before it", "TRUNCATE TABLE dbo.a;" + log_row + load),
+        ("a check could raise before it", "IF @n = 0 RAISERROR('empty', 16, "
+         "1); " + log_row + load),
+        ("a THROW before it", "IF @n = 0 THROW 50000, 'empty', 1; " +
+         log_row + load),
+        ("it sits in an open transaction", "BEGIN TRAN; " + log_row + load +
+         " COMMIT"),
+        ("the path returns after it", "IF @n = 0 BEGIN " + log_row +
+         " RETURN END" + load),
+        ("the work is the other branch", "IF @n = 0 " + log_row[:-1] +
+         " ELSE" + load),
+        ("only the CATCH block follows", "BEGIN TRY " + log_row +
+         " END TRY BEGIN CATCH EXEC dbo.report_error END CATCH"),
+        ("the word is in a WHERE", "INSERT dbo.a SELECT id FROM dbo.etl_log "
+         "WHERE status = 'Success';" + load),
+        ("the word is in an UPDATE's WHERE", "UPDATE dbo.a SET x = 1 WHERE "
+         "status = 'Success';" + load),
+        ("the word is tested after the row", "INSERT dbo.etl_log VALUES "
+         "('load', 'Started') IF @s = 'Success'" + load),
+        ("the word is assigned after the row", "INSERT dbo.etl_log VALUES "
+         "('load', 'Started') SET @s = 'Success'" + load),
+        ("the status is computed", "INSERT dbo.etl_log SELECT CASE WHEN "
+         "@n > 0 THEN 'Success' ELSE 'Failed' END;" + load),
+        ("the status is computed, with no ELSE", "INSERT dbo.etl_log SELECT "
+         "CASE WHEN @n > 0 THEN 'Success' END;" + load),
+        ("the word starts a longer text", "INSERT dbo.etl_log VALUES "
+         "('load', 'Complete' + @detail);" + load),
+        ("the log is written again in brackets", log_row + load +
+         " UPDATE [dbo].[etl_log] SET status = @result"),
+        ("only a change of user follows", log_row +
+         " EXECUTE AS LOGIN = 'reader'"),
+        ("the call is in a comment", "-- " + log_row + "\n" + load),
+        ("only a mail follows", log_row + " EXEC msdb.dbo.sp_send_dbmail "
+         "@subject = 'done'"),
+        ("only a temp table follows", log_row + " INSERT #t VALUES (1)"),
+        ("only statistics follow", log_row + " UPDATE STATISTICS dbo.a"),
+        ("nothing follows", log_row),
+        ("a MERGE branch is one statement", "MERGE dbo.a AS t USING s ON "
+         "t.i = s.i WHEN MATCHED THEN UPDATE SET t.s = 'Complete';" + load))
+    flagged = [label for label, sql in clean if early_success(sql)]
+    check(flagged == [], "%d commands that are not this fault are left "
+          "alone: %s  <-- pinned defect" % (len(clean),
+                                            ", ".join(flagged) or "all"))
+
     # ---- history
     t0 = datetime.datetime(2026, 9, 1, 2, 0, 0)
     seq = [0]
@@ -1690,7 +1876,8 @@ def self_test():
            "history of a job that is not in the jobs export is refused")
 
     report = build_report([job()], [step(1), step(2)])
-    check(report.checked == ["step flow", "job references"] and
+    check(report.checked == ["step flow", "job references",
+                             "success rows"] and
           gate(report) == 1, "a steps export alone checks flow and "
           "references, and fails on an unreachable step")
     report = build_report([job()], history=history(*normal),
